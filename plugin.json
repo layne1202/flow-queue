@@ -1,0 +1,15 @@
+{
+  "name": "flow-queue",
+  "displayName": "FlowQueue · 灵流队列",
+  "version": "1.0.0",
+  "description": "Codex & Claude IDE 风格的可视化任务队列插件：支持拖拽调序、一键置顶、行内编辑、单条暂挂（Hold）、批量拆条、报错自动暂停保护，以及回合结束自动续接执行。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "FlowQueue Contributors"
+  },
+  "suggestedPrompts": [
+    "打开 FlowQueue 任务队列面板",
+    "把接下来的开发任务拆解成有序步骤加入 FlowQueue 队列",
+    "查看当前会话的 FlowQueue 排队任务并把测试任务置顶"
+  ]
+}

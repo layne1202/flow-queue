@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "flow-queue": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "exec python3 \"${PLUGIN_ROOT:-$HOME/.gemini/config/plugins/flow-queue}/scripts/mcp_server.py\""
+      ]
+    }
+  }
+}

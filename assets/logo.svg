@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="fq-bg" x1="32" y1="28" x2="224" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E1B4B"/>
+      <stop offset="55%" stop-color="#312E81"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="fq-accent" x1="56" y1="64" x2="200" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="50%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="fq-arrow" x1="168" y1="72" x2="168" y2="192" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <filter id="fq-glow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#38BDF8" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Safe ~11% outer margin (28px on 256x256) -->
+  <rect x="28" y="28" width="200" height="200" rx="46" fill="url(#fq-bg)" stroke="#6366F1" stroke-opacity="0.45" stroke-width="3"/>
+
+  <!-- Top Active #1 Card -->
+  <g filter="url(#fq-glow)">
+    <rect x="54" y="64" width="148" height="36" rx="11" fill="url(#fq-accent)"/>
+    <circle cx="73" cy="82" r="4" fill="#FFFFFF"/>
+    <circle cx="73" cy="82" r="7.5" stroke="#FFFFFF" stroke-opacity="0.4" stroke-width="2"/>
+    <rect x="89" y="78" width="76" height="8" rx="4" fill="#FFFFFF"/>
+    <path d="M180 76L190 82L180 88V76Z" fill="#FFFFFF"/>
+  </g>
+
+  <!-- Middle Card (#2 Reorderable) -->
+  <rect x="54" y="114" width="116" height="32" rx="10" fill="#FFFFFF" fill-opacity="0.12" stroke="#A5B4FC" stroke-opacity="0.35" stroke-width="2"/>
+  <circle cx="70" cy="126" r="2.2" fill="#C7D2FE"/>
+  <circle cx="70" cy="134" r="2.2" fill="#C7D2FE"/>
+  <circle cx="77" cy="126" r="2.2" fill="#C7D2FE"/>
+  <circle cx="77" cy="134" r="2.2" fill="#C7D2FE"/>
+  <rect x="90" y="126.5" width="62" height="7" rx="3.5" fill="#E0E7FF" fill-opacity="0.88"/>
+
+  <!-- Bottom Card (#3 Held/Queued) -->
+  <rect x="54" y="160" width="116" height="32" rx="10" fill="#FFFFFF" fill-opacity="0.07" stroke="#94A3B8" stroke-opacity="0.28" stroke-width="2"/>
+  <circle cx="70" cy="172" r="2.2" fill="#94A3B8"/>
+  <circle cx="70" cy="180" r="2.2" fill="#94A3B8"/>
+  <circle cx="77" cy="172" r="2.2" fill="#94A3B8"/>
+  <circle cx="77" cy="180" r="2.2" fill="#94A3B8"/>
+  <rect x="90" y="172.5" width="46" height="7" rx="3.5" fill="#CBD5E1" fill-opacity="0.65"/>
+
+  <!-- Dynamic Upward Reorder Curve & Arrow -->
+  <path d="M188 182V120" stroke="url(#fq-arrow)" stroke-width="7" stroke-linecap="round"/>
+  <path d="M175 133L188 118L201 133" stroke="url(#fq-arrow)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

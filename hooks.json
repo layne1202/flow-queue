@@ -1,0 +1,18 @@
+{
+  "flow-queue-orchestrator": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/stop_hook.py --event PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/stop_hook.py --event Stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

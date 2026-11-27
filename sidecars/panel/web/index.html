@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FlowQueue · 灵流队列</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="/preload.js"></script>
+</head>
+<body>
+  <div id="fq-app" class="fq-shell">
+    <!-- Top Glass Header -->
+    <header class="fq-header">
+      <div class="fq-brand">
+        <img src="/assets/logo.svg" alt="FlowQueue" class="fq-logo" />
+        <div class="fq-brand-text">
+          <div class="fq-title-row">
+            <span class="fq-title" data-i18n="brandTitle">灵流队列</span>
+            <span class="fq-subtitle">FlowQueue</span>
+          </div>
+          <div id="fq-session-status" class="fq-session-sub">…</div>
+        </div>
+      </div>
+
+      <div class="fq-header-actions">
+        <button id="btn-toggle-pause" class="fq-status-pill is-active" type="button">
+          <span class="fq-pulse-dot"></span>
+          <span id="lbl-pause-state">自动续接</span>
+        </button>
+        <button id="btn-lang" class="fq-icon-btn fq-lang-btn" type="button" title="Switch Language / 切换中英文">
+          中
+        </button>
+        <button id="btn-theme" class="fq-icon-btn" type="button" title="Theme / 外观">
+          ◐
+        </button>
+        <button id="btn-settings" class="fq-icon-btn" type="button" title="Settings / 设置">
+          ⚙
+        </button>
+      </div>
+    </header>
+
+    <!-- Collapsible Settings Drawer -->
+    <section id="fq-settings-drawer" class="fq-settings-drawer hidden" aria-label="Settings">
+      <div class="fq-settings-title" data-i18n="settingsHeader">智能护栏与续接策略</div>
+      <label class="fq-toggle-row">
+        <div>
+          <div class="fq-toggle-name" data-i18n="setPauseErrName">异常 / 中断时自动暂停队列</div>
+          <div class="fq-toggle-desc" data-i18n="setPauseErrDesc">上一轮报错或手动取消时暂停连发，防止污染错误上下文</div>
+        </div>
+        <input type="checkbox" id="chk-pause-on-error" checked />
+      </label>
+      <label class="fq-toggle-row">
+        <div>
+          <div class="fq-toggle-name" data-i18n="setIdleName">等待后台子任务全部空闲</div>
+          <div class="fq-toggle-desc" data-i18n="setIdleDesc">存在运行中的后台终端或 Subagent 时延后续接</div>
+        </div>
+        <input type="checkbox" id="chk-require-idle" checked />
+      </label>
+      <label class="fq-toggle-row">
+        <div>
+          <div class="fq-toggle-name" data-i18n="setGlobalName">会话队列空时自动消费全局池</div>
+          <div class="fq-toggle-desc" data-i18n="setGlobalDesc">自动从「全局共享池」拉取就绪任务继续执行</div>
+        </div>
+        <input type="checkbox" id="chk-consume-global" checked />
+      </label>
+    </section>
+
+    <!-- Scope Segmented Tabs + Session Selector -->
+    <nav class="fq-nav">
+      <div class="fq-tabs" role="tablist">
+        <button class="fq-tab active" data-tab="session" role="tab" type="button">
+          <span data-i18n="tabSession">💬 会话队列</span>
+          <span id="badge-session-count" class="fq-badge">0</span>
+        </button>
+        <button class="fq-tab" data-tab="global" role="tab" type="button">
+          <span data-i18n="tabGlobal">🌐 全局池</span>
+          <span id="badge-global-count" class="fq-badge">0</span>
+        </button>
+        <button class="fq-tab" data-tab="history" role="tab" type="button">
+          <span data-i18n="tabHistory">🕒 历史</span>
+          <span id="badge-history-count" class="fq-badge is-muted">0</span>
+        </button>
+      </div>
+
+      <div id="fq-session-bar" class="fq-session-bar">
+        <span class="fq-session-label" data-i18n="targetSessionLabel">目标会话</span>
+        <select id="sel-session" class="fq-session-select"></select>
+        <button id="btn-refresh" class="fq-mini-btn" type="button" title="Sync / 立即同步">↻</button>
+      </div>
+    </nav>
+
+    <!-- Pause / Error Protection Banner -->
+    <div id="fq-alert-banner" class="fq-alert-banner hidden">
+      <div class="fq-alert-text" id="fq-alert-text"></div>
+      <button id="btn-resume-banner" class="fq-alert-btn" type="button" data-i18n="resumeBtn">▶ 恢复连发</button>
+    </div>
+
+    <!-- Queue Action Toolbar -->
+    <div id="fq-toolbar" class="fq-toolbar hidden">
+      <button id="btn-dispatch-next" class="fq-primary-dispatch-btn" type="button">
+        <span id="lbl-dispatch-next" data-i18n="dispatchFirstBtn">▶ 立即投喂首条 (#1)</span>
+      </button>
+      <div class="fq-toolbar-right">
+        <button id="btn-toggle-all-hold" class="fq-ghost-btn" type="button"></button>
+        <button id="btn-export-md" class="fq-ghost-btn" type="button" data-i18n="exportMdBtn">📋 导出</button>
+        <button id="btn-reverse" class="fq-ghost-btn" type="button" data-i18n="reverseBtn">⇅ 倒序</button>
+        <button id="btn-clear-all" class="fq-ghost-btn is-danger" type="button" data-i18n="clearBtn">清空</button>
+      </div>
+    </div>
+
+    <!-- Main Scrollable Viewport (Queue Cards or History) -->
+    <main id="fq-list-viewport" class="fq-viewport" aria-live="polite"></main>
+
+    <!-- Inline Custom Recipe Creator Drawer (No blocked window.prompt!) -->
+    <section id="fq-recipe-drawer" class="fq-recipe-drawer hidden">
+      <div class="fq-recipe-drawer-head">
+        <span data-i18n="newRecipeTitle">保存为快捷模板</span>
+        <button id="btn-cancel-recipe" class="fq-act-btn" type="button">✕</button>
+      </div>
+      <div class="fq-recipe-drawer-row">
+        <input id="txt-recipe-label" type="text" class="fq-recipe-name-input" maxlength="24" placeholder="模板名称 (如：🚀 部署检查)" />
+        <button id="btn-save-recipe" class="fq-enqueue-btn" type="button" data-i18n="saveBtn">保存</button>
+      </div>
+    </section>
+
+    <!-- Bottom Composer Dock (Codex + Claude IDE Style) -->
+    <footer class="fq-composer-dock">
+      <!-- Quick Recipe Chips -->
+      <div class="fq-recipes-row">
+        <div id="fq-recipes-list" class="fq-recipes-scroll"></div>
+        <button id="btn-add-recipe" class="fq-recipe-add-btn" type="button" data-i18n="addTemplateBtn">＋模板</button>
+      </div>
+
+      <!-- Mode & Metadata Bar -->
+      <div class="fq-composer-topbar">
+        <div class="fq-mode-switch">
+          <button id="mode-single" class="fq-mode-btn active" type="button" data-i18n="modeSingle">单条编排</button>
+          <button id="mode-batch" class="fq-mode-btn" type="button">
+            <span data-i18n="modeBatch">📑 批量拆条</span>
+            <span id="badge-batch-preview" class="fq-batch-count hidden">0</span>
+          </button>
+        </div>
+
+        <div class="fq-meta-controls">
+          <select id="sel-priority" class="fq-meta-select"></select>
+          <label class="fq-hold-check">
+            <input type="checkbox" id="chk-enqueue-held" />
+            <span data-i18n="holdCheck">暂挂</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Live Batch Split Preview -->
+      <div id="fq-batch-preview-box" class="fq-batch-preview-box hidden"></div>
+
+      <!-- Prompt Textarea -->
+      <div class="fq-input-wrap">
+        <textarea id="txt-prompt" class="fq-textarea" rows="2"></textarea>
+        <input id="txt-note" type="text" class="fq-note-input" />
+      </div>
+
+      <!-- Submit Action Row -->
+      <div class="fq-composer-actions">
+        <div class="fq-shortcut-hint" id="fq-shortcut-hint"></div>
+        <div class="fq-submit-group">
+          <button id="btn-steer-now" class="fq-steer-btn" type="button" data-i18n="steerBtn">⚡ 直发</button>
+          <button id="btn-pin-top" class="fq-top-btn" type="button" data-i18n="pinTopBtn">⤒ 置顶</button>
+          <button id="btn-enqueue" class="fq-enqueue-btn" type="button" data-i18n="enqueueBtn">＋ 入队</button>
+        </div>
+      </div>
+    </footer>
+
+    <!-- Floating Toast with Optional Action (Undo) -->
+    <div id="fq-toast" class="fq-toast hidden" role="status">
+      <span id="fq-toast-msg"></span>
+      <button id="fq-toast-action" class="fq-toast-btn hidden" type="button"></button>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
