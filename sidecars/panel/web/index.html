@@ -10,6 +10,20 @@
 </head>
 <body>
   <div id="fq-app" class="fq-shell">
+    <!-- External File Drop Overlay -->
+    <div id="fq-file-drop-overlay" class="fq-file-drop-overlay hidden">
+      <div class="fq-file-drop-box">
+        <div class="fq-file-drop-icon">📎</div>
+        <div id="fq-file-drop-label" data-i18n="dropFilesHint">松开鼠标添加图片或文件附件</div>
+      </div>
+    </div>
+
+    <!-- Image Lightbox Modal -->
+    <div id="fq-lightbox" class="fq-lightbox hidden">
+      <img id="fq-lightbox-img" src="" alt="Preview" />
+      <div id="fq-lightbox-caption" class="fq-lightbox-caption"></div>
+    </div>
+
     <!-- Top Glass Header -->
     <header class="fq-header">
       <div class="fq-brand">
@@ -43,6 +57,13 @@
     <!-- Collapsible Settings Drawer -->
     <section id="fq-settings-drawer" class="fq-settings-drawer hidden" aria-label="Settings">
       <div class="fq-settings-title" data-i18n="settingsHeader">智能护栏与续接策略</div>
+      <label class="fq-toggle-row">
+        <div>
+          <div class="fq-toggle-name" data-i18n="setEchoName">在左侧主对话中显示投喂内容</div>
+          <div class="fq-toggle-desc" data-i18n="setEchoDesc">投喂或自动续接时，在主对话流内嵌显示指令正文与附件链接</div>
+        </div>
+        <input type="checkbox" id="chk-echo-chat" checked />
+      </label>
       <label class="fq-toggle-row">
         <div>
           <div class="fq-toggle-name" data-i18n="setPauseErrName">异常 / 中断时自动暂停队列</div>
@@ -112,7 +133,7 @@
     <!-- Main Scrollable Viewport (Queue Cards or History) -->
     <main id="fq-list-viewport" class="fq-viewport" aria-live="polite"></main>
 
-    <!-- Inline Custom Recipe Creator Drawer (No blocked window.prompt!) -->
+    <!-- Inline Custom Recipe Creator Drawer -->
     <section id="fq-recipe-drawer" class="fq-recipe-drawer hidden">
       <div class="fq-recipe-drawer-head">
         <span data-i18n="newRecipeTitle">保存为快捷模板</span>
@@ -124,15 +145,23 @@
       </div>
     </section>
 
-    <!-- Bottom Composer Dock (Codex + Claude IDE Style) -->
-    <footer class="fq-composer-dock">
+    <!-- Bottom Composer Dock -->
+    <footer id="fq-composer-dock" class="fq-composer-dock">
+      <input
+        id="file-picker"
+        type="file"
+        multiple
+        class="hidden"
+        accept="image/*,.pdf,.txt,.md,.json,.csv,.py,.js,.ts,.tsx,.jsx,.go,.rs,.java,.yaml,.yml,.log,.html,.css,.sql,.mp3,.wav,.mp4,.mov"
+      />
+
       <!-- Quick Recipe Chips -->
       <div class="fq-recipes-row">
         <div id="fq-recipes-list" class="fq-recipes-scroll"></div>
         <button id="btn-add-recipe" class="fq-recipe-add-btn" type="button" data-i18n="addTemplateBtn">＋模板</button>
       </div>
 
-      <!-- Mode & Metadata Bar -->
+      <!-- Mode, Attachment Picker & Metadata Bar -->
       <div class="fq-composer-topbar">
         <div class="fq-mode-switch">
           <button id="mode-single" class="fq-mode-btn active" type="button" data-i18n="modeSingle">单条编排</button>
@@ -143,6 +172,9 @@
         </div>
 
         <div class="fq-meta-controls">
+          <button id="btn-attach" class="fq-attach-btn" type="button">
+            <span data-i18n="attachBtn">📎 附图/文件</span>
+          </button>
           <select id="sel-priority" class="fq-meta-select"></select>
           <label class="fq-hold-check">
             <input type="checkbox" id="chk-enqueue-held" />
@@ -153,6 +185,9 @@
 
       <!-- Live Batch Split Preview -->
       <div id="fq-batch-preview-box" class="fq-batch-preview-box hidden"></div>
+
+      <!-- Staged Attachments Strip (Thumbnails + File Chips) -->
+      <div id="fq-composer-attachments" class="fq-att-strip hidden"></div>
 
       <!-- Prompt Textarea -->
       <div class="fq-input-wrap">

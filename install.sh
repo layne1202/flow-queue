@@ -39,6 +39,8 @@ chmod +x "$TMP_STAGE/scripts/"*.py "$TMP_STAGE/sidecars/panel/run.mjs"
 rm -rf "$DEST_DIR"
 mv "$TMP_STAGE" "$DEST_DIR"
 
-echo "✓ FlowQueue v1.0.0 installed successfully!"
+VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$SRC_DIR/plugin.json" 2>/dev/null || echo "latest")"
+
+echo "✓ FlowQueue v${VERSION} installed successfully!"
 echo "  Plugin path : $DEST_DIR"
 echo "  Next step   : Restart Antigravity (or reload window) to activate the Aux Pane UI, Stop Hook, and MCP tools."

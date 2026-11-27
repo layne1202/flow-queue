@@ -1262,3 +1262,171 @@ textarea {
 .fq-card.is-flashing {
   animation: fqCardFlash 0.85s var(--fq-ease);
 }
+
+/* ==========================================================================
+   Multimodal Attachments, Paste/Drop Overlay & Lightbox (v1.1.0)
+   ========================================================================== */
+
+.fq-attach-btn {
+  padding: 2.5px 7.5px;
+  border-radius: 6px;
+  border: 1px solid var(--fq-border);
+  background: var(--fq-surface-subtle);
+  color: var(--fq-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s var(--fq-ease);
+}
+
+.fq-attach-btn:hover {
+  border-color: var(--fq-accent-border);
+  background: var(--fq-accent-soft);
+  color: var(--fq-accent);
+}
+
+.fq-att-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 4px 2px 2px;
+}
+
+.fq-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 210px;
+  padding: 3px 7px 3px 4px;
+  border-radius: 8px;
+  border: 1px solid var(--fq-border-strong);
+  background: var(--fq-surface-subtle);
+  font-size: 11px;
+  color: var(--fq-text);
+  transition: border-color 0.14s;
+}
+
+.fq-att-chip:hover {
+  border-color: var(--fq-accent-border);
+}
+
+.fq-att-thumb {
+  width: 28px;
+  height: 28px;
+  border-radius: 5px;
+  object-fit: cover;
+  background: var(--fq-bg);
+  border: 1px solid var(--fq-border);
+  flex-shrink: 0;
+  cursor: zoom-in;
+}
+
+.fq-att-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 5px;
+  background: var(--fq-accent-soft);
+  color: var(--fq-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.fq-att-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+
+.fq-att-name {
+  font-weight: 600;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fq-att-size {
+  font-size: 9.5px;
+  color: var(--fq-text-muted);
+}
+
+.fq-att-remove {
+  border: none;
+  background: transparent;
+  color: var(--fq-text-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.fq-att-remove:hover {
+  color: var(--fq-rose);
+}
+
+.fq-card-attachments {
+  margin-top: 7px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fq-file-drop-overlay {
+  position: fixed;
+  inset: 8px;
+  z-index: 120;
+  border-radius: 14px;
+  border: 2px dashed var(--fq-accent);
+  background: color-mix(in srgb, var(--fq-bg) 84%, transparent);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.fq-file-drop-box {
+  text-align: center;
+  color: var(--fq-accent);
+  font-weight: 700;
+  font-size: 13.5px;
+}
+
+.fq-file-drop-icon {
+  font-size: 32px;
+  margin-bottom: 6px;
+}
+
+.fq-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgba(8, 12, 20, 0.84);
+  backdrop-filter: blur(8px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  cursor: zoom-out;
+}
+
+.fq-lightbox img {
+  max-width: 94%;
+  max-height: 82vh;
+  border-radius: 10px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  object-fit: contain;
+}
+
+.fq-lightbox-caption {
+  margin-top: 10px;
+  color: #E2E8F0;
+  font-size: 12px;
+  font-weight: 500;
+}

@@ -1,33 +1,42 @@
 #!/usr/bin/env python3
 """
-FlowQueue Shared Atomic State Engine (Zero external dependencies, Python 3.9+)
+FlowQueue Shared Atomic State & Attachment Engine (v1.1.0, Zero Dependencies)
 
-Provides cross-process safe state persistence shared by:
-- Antigravity Lifecycle Hooks (PreInvocation / Stop)
-- Antigravity Stdio MCP Server (flow-queue)
-- Sidecar Web UI Backend (Node.js ESM + sidecar_sdk)
+Provides cross-process safe state persistence, multimodal file/image attachment
+storage, and left-chat `pendingEcho` staging shared by:
+- Antigravity Lifecycle Hooks (`PreInvocation` inline echo + `Stop` auto-chain)
+- Antigravity Stdio MCP Server (`flow-queue`)
+- Sidecar Web UI Backend (`Node.js ESM + sidecar_sdk`)
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import copy
 import datetime as dt
 import errno
 import json
+import mimetypes
 import os
 import pathlib
 import re
+import shutil
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
+ATTACHMENT_ID_RE = re.compile(r"^fqatt_[a-zA-Z0-9_-]{4,64}$")
 VALID_PRIORITIES = {"normal", "high", "check"}
 VALID_STATUSES = {"ready", "held"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp"}
+
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024  # 20 MB per file
 MAX_HISTORY = 60
 MAX_TRASH = 20
 MAX_SESSIONS = 40
+ECHO_TTL_SECONDS = 180.0
 
 DEFAULT_RECIPES: List[Dict[str, str]] = [
     {
@@ -66,6 +75,13 @@ def utc_now_iso() -> str:
     )
 
 
+def get_app_data_dir() -> pathlib.Path:
+    app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    if app_data:
+        return pathlib.Path(app_data).expanduser().resolve()
+    return pathlib.Path.home() / ".gemini" / "antigravity"
+
+
 def resolve_state_dir() -> pathlib.Path:
     override = os.environ.get("FLOW_QUEUE_STATE_DIR", "").strip()
     if override:
@@ -73,15 +89,15 @@ def resolve_state_dir() -> pathlib.Path:
         p.mkdir(parents=True, exist_ok=True)
         return p
 
-    app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
-    if app_data:
-        base = pathlib.Path(app_data).expanduser().resolve()
-    else:
-        base = pathlib.Path.home() / ".gemini" / "antigravity"
-
-    target = base / "flow_queue"
+    target = get_app_data_dir() / "flow_queue"
     target.mkdir(parents=True, exist_ok=True)
     return target
+
+
+def resolve_uploads_dir() -> pathlib.Path:
+    d = resolve_state_dir() / "uploads"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def get_state_paths() -> Tuple[pathlib.Path, pathlib.Path]:
@@ -106,6 +122,217 @@ def make_id(prefix: str = "fq") -> str:
     return f"{prefix}_{stamp}_{rand}"
 
 
+def sanitize_filename(name: str) -> str:
+    base = os.path.basename(str(name or "attachment").strip())
+    base = re.sub(r"[\x00-\x1f/\\:*?\"<>|]+", "_", base).strip(" ._")
+    if not base:
+        base = "attachment.bin"
+    if len(base) > 80:
+        stem, ext = os.path.splitext(base)
+        base = stem[: max(1, 80 - len(ext))] + ext
+    return base
+
+
+def format_size_human(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.2f} MB"
+
+
+def normalize_attachments(raw_list: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_list, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in raw_list[:16]:
+        if not isinstance(item, dict):
+            continue
+        att_id = str(item.get("id") or "").strip()
+        file_path = str(item.get("path") or "").strip()
+        if not att_id or not file_path:
+            continue
+        name = sanitize_filename(str(item.get("name") or os.path.basename(file_path)))
+        mime = str(item.get("mimeType") or mimetypes.guess_type(name)[0] or "application/octet-stream")
+        ext = os.path.splitext(name)[1].lower()
+        is_img = bool(item.get("isImage")) or mime.startswith("image/") or ext in IMAGE_EXTS
+        out.append(
+            {
+                "id": att_id,
+                "name": name,
+                "mimeType": mime,
+                "size": int(item.get("size") or 0),
+                "path": file_path,
+                "isImage": is_img,
+            }
+        )
+    return out
+
+
+def save_uploaded_attachment(
+    filename: str, data_base64: str, mime_type: str = ""
+) -> Dict[str, Any]:
+    if not data_base64 or not str(data_base64).strip():
+        raise ValueError("附件内容为空")
+    raw_b64 = str(data_base64).strip()
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        header, raw_b64 = raw_b64.split(",", 1)
+        if not mime_type and ";" in header:
+            mime_type = header[5:].split(";", 1)[0]
+
+    binary = base64.b64decode(raw_b64)
+    if len(binary) > MAX_ATTACHMENT_BYTES:
+        raise ValueError("单个附件大小不能超过 20 MB (Max 20 MB per file)")
+
+    safe_name = sanitize_filename(filename)
+    guessed_mime = mime_type or mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+    ext = os.path.splitext(safe_name)[1].lower()
+    if not ext and guessed_mime.startswith("image/"):
+        sub = guessed_mime.split("/", 1)[1].split("+")[0]
+        ext = ".jpg" if sub == "jpeg" else f".{sub}"
+        safe_name = f"{safe_name}{ext}"
+
+    att_id = make_id("fqatt")
+    uploads_dir = resolve_uploads_dir()
+    dest_path = uploads_dir / f"{att_id}_{safe_name}"
+    dest_path.write_bytes(binary)
+
+    is_img = guessed_mime.startswith("image/") or ext in IMAGE_EXTS
+    return {
+        "id": att_id,
+        "name": safe_name,
+        "mimeType": guessed_mime,
+        "size": len(binary),
+        "path": str(dest_path),
+        "isImage": is_img,
+    }
+
+
+def resolve_attachment_file_by_id(att_id: str) -> Optional[Tuple[pathlib.Path, str]]:
+    cleaned = str(att_id or "").strip()
+    if not ATTACHMENT_ID_RE.match(cleaned):
+        return None
+    uploads_dir = resolve_uploads_dir().resolve()
+    for p in uploads_dir.glob(f"{cleaned}_*"):
+        resolved = p.resolve()
+        if resolved.parent == uploads_dir and resolved.is_file():
+            mime = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+            return resolved, mime
+    return None
+
+
+def materialize_attachments_for_session(
+    attachments: List[Dict[str, Any]], session_id: Optional[str]
+) -> List[Dict[str, Any]]:
+    """
+    Copies attachments into `<appDataDir>/brain/<session_id>/.flow_queue_uploads/`
+    when a target conversation brain directory exists, ensuring zero-friction
+    `read_file` multimodal access inside that conversation.
+    """
+    norm_atts = normalize_attachments(attachments)
+    if not norm_atts or not session_id or not SESSION_ID_RE.match(session_id):
+        return norm_atts
+
+    brain_session_dir = get_app_data_dir() / "brain" / session_id
+    if not brain_session_dir.is_dir():
+        return norm_atts
+
+    dest_dir = brain_session_dir / ".flow_queue_uploads"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    result: List[Dict[str, Any]] = []
+    for att in norm_atts:
+        copied = dict(att)
+        src = pathlib.Path(att["path"])
+        if src.is_file():
+            target = dest_dir / f"{att['id']}_{sanitize_filename(att['name'])}"
+            if not target.exists():
+                try:
+                    shutil.copy2(src, target)
+                except OSError:
+                    target = src
+            copied["path"] = str(target)
+        result.append(copied)
+    return result
+
+
+def build_dispatch_prompt(
+    prompt: str, attachments: List[Dict[str, Any]], lang: str = "zh"
+) -> str:
+    base = str(prompt or "").strip()
+    atts = normalize_attachments(attachments)
+    if not atts:
+        return base
+
+    lines: List[str] = []
+    if lang == "en":
+        lines.append("<ATTACHED_FILES>")
+        lines.append(
+            "The user attached the following local file(s)/image(s) to this request. "
+            "You MUST call `read_file` on each path below to inspect them before answering:"
+        )
+        for a in atts:
+            kind = "Image" if a.get("isImage") else "File"
+            lines.append(f"- [{kind}: {a['name']} ({a['mimeType']})]: {a['path']}")
+        lines.append("</ATTACHED_FILES>")
+    else:
+        lines.append("<ATTACHED_FILES>")
+        lines.append(
+            "用户随本条指令附带了以下本地图片/附件文件，请务必先调用 `read_file` 工具读取对应路径查看内容后再回答："
+        )
+        for a in atts:
+            kind = "图片" if a.get("isImage") else "附件"
+            lines.append(f"- [{kind}: {a['name']} ({a['mimeType']})]: {a['path']}")
+        lines.append("</ATTACHED_FILES>")
+
+    if base:
+        return f"{base}\n\n" + "\n".join(lines)
+    return "\n".join(lines)
+
+
+def format_echo_markdown(entry: Dict[str, Any], lang: str = "zh") -> str:
+    via = str(entry.get("via") or "ui_send")
+    prompt = str(entry.get("prompt") or "").strip()
+    note = str(entry.get("note") or "").strip()
+    atts = normalize_attachments(entry.get("attachments") or [])
+
+    if lang == "en":
+        via_badge = {
+            "stop_hook": "Auto-Chained from Queue",
+            "steer_now": "Immediate Steer",
+            "new_session": "New Session",
+        }.get(via, "Sent from FlowQueue")
+        header = f"> **💬 User Request (FlowQueue · {via_badge})**"
+    else:
+        via_badge = {
+            "stop_hook": "队列自动续接",
+            "steer_now": "立即插队直发",
+            "new_session": "新会话投喂",
+        }.get(via, "面板投喂")
+        header = f"> **💬 用户指令（FlowQueue · {via_badge}）**"
+
+    out_lines = [header, ">"]
+    if prompt:
+        for ln in prompt.splitlines():
+            out_lines.append(f"> {ln}" if ln.strip() else ">")
+
+    if note:
+        prefix = "Note" if lang == "en" else "附注"
+        out_lines.extend([">", f"> 📌 *{prefix}: {note}*"])
+
+    if atts:
+        att_links = []
+        for a in atts:
+            icon = "🖼️" if a.get("isImage") else "📎"
+            uri_path = pathlib.Path(a["path"]).as_posix()
+            size_lbl = format_size_human(int(a.get("size") or 0))
+            att_links.append(f"[{icon} {a['name']}](file://{uri_path}) *({size_lbl})*")
+        att_title = "Attachments" if lang == "en" else "附件"
+        out_lines.extend([">", f"> 📎 **{att_title}**：" + " · ".join(att_links)])
+
+    return "\n".join(out_lines)
+
+
 def default_queue_obj(scope: str, title: str = "") -> Dict[str, Any]:
     now = utc_now_iso()
     return {
@@ -127,6 +354,7 @@ def default_state() -> Dict[str, Any]:
             "pauseOnError": True,
             "requireFullyIdle": True,
             "consumeGlobalQueue": True,
+            "echoToChat": True,
             "theme": "auto",
             "lang": "auto",
             "recipes": copy.deepcopy(DEFAULT_RECIPES),
@@ -135,6 +363,7 @@ def default_state() -> Dict[str, Any]:
             "global": default_queue_obj("global", "全局共享待办池"),
         },
         "sessions": {},
+        "pendingEcho": {},
         "history": [],
         "trash": [],
     }
@@ -151,13 +380,14 @@ def ensure_state_shape(raw: Any) -> Dict[str, Any]:
         "settings": copy.deepcopy(base["settings"]),
         "queues": {},
         "sessions": {},
+        "pendingEcho": {},
         "history": [],
         "trash": [],
     }
 
     raw_settings = raw.get("settings")
     if isinstance(raw_settings, dict):
-        for bool_key in ("pauseOnError", "requireFullyIdle", "consumeGlobalQueue"):
+        for bool_key in ("pauseOnError", "requireFullyIdle", "consumeGlobalQueue", "echoToChat"):
             if isinstance(raw_settings.get(bool_key), bool):
                 state["settings"][bool_key] = raw_settings[bool_key]
         if raw_settings.get("theme") in ("auto", "dark", "light"):
@@ -167,7 +397,11 @@ def ensure_state_shape(raw: Any) -> Dict[str, Any]:
         if isinstance(raw_settings.get("recipes"), list):
             cleaned_recipes = []
             for r in raw_settings["recipes"][:20]:
-                if isinstance(r, dict) and str(r.get("label", "")).strip() and str(r.get("prompt", "")).strip():
+                if (
+                    isinstance(r, dict)
+                    and str(r.get("label", "")).strip()
+                    and str(r.get("prompt", "")).strip()
+                ):
                     cleaned_recipes.append(
                         {
                             "id": str(r.get("id") or make_id("rcp")),
@@ -196,7 +430,8 @@ def ensure_state_shape(raw: Any) -> Dict[str, Any]:
                 if not isinstance(it, dict):
                     continue
                 prompt_txt = str(it.get("prompt") or "").strip()
-                if not prompt_txt:
+                atts = normalize_attachments(it.get("attachments"))
+                if not prompt_txt and not atts:
                     continue
                 prio = str(it.get("priority") or "normal")
                 if prio not in VALID_PRIORITIES:
@@ -211,6 +446,7 @@ def ensure_state_shape(raw: Any) -> Dict[str, Any]:
                         "note": str(it.get("note") or "").strip(),
                         "priority": prio,
                         "status": st,
+                        "attachments": atts,
                         "source": str(it.get("source") or "ui"),
                         "createdAt": str(it.get("createdAt") or q_obj["updatedAt"]),
                         "updatedAt": str(it.get("updatedAt") or q_obj["updatedAt"]),
@@ -238,6 +474,21 @@ def ensure_state_shape(raw: Any) -> Dict[str, Any]:
                 "updatedAt": str(s_val.get("updatedAt") or state["updatedAt"]),
             }
 
+    raw_echo = raw.get("pendingEcho")
+    if isinstance(raw_echo, dict):
+        now_ts = time.time()
+        for sid, entries in raw_echo.items():
+            if not SESSION_ID_RE.match(str(sid)) or not isinstance(entries, list):
+                continue
+            valid_entries = [
+                e
+                for e in entries
+                if isinstance(e, dict)
+                and (now_ts - float(e.get("createdAtEpoch") or now_ts)) < ECHO_TTL_SECONDS
+            ]
+            if valid_entries:
+                state["pendingEcho"][str(sid)] = valid_entries[:10]
+
     if isinstance(raw.get("history"), list):
         state["history"] = [h for h in raw["history"] if isinstance(h, dict)][:MAX_HISTORY]
 
@@ -260,7 +511,6 @@ def acquire_state_lock(lock_path: pathlib.Path, timeout_sec: float = 3.0):
         except OSError as exc:
             if exc.errno != errno.EEXIST:
                 raise
-            # Recover stale lock older than 10 seconds
             try:
                 stat = lock_path.stat()
                 if time.time() - stat.st_mtime > 10.0:
@@ -355,29 +605,18 @@ def _unmask_code_fences(text: str, blocks: List[str]) -> str:
 
 
 def split_batch_text(raw_text: str) -> List[str]:
-    """
-    Intelligently splits a multi-step block of text into ordered individual prompts
-    while preserving fenced code blocks (```...```) intact.
-    Supports:
-    1. Explicit `---` horizontal rule dividers
-    2. Markdown checklists (`- [ ] ...` / `* [ ] ...`)
-    3. Top-level numbered lists (`1. ...`, `2. ...` or `1) ...`)
-    4. Bullet lists (`- ...` / `* ...`) or blank-line separated paragraphs
-    """
     text = (raw_text or "").replace("\r\n", "\n").strip()
     if not text:
         return []
 
     masked, blocks = _mask_code_fences(text)
 
-    # 1. Explicit `---` divider on its own line (outside code fences)
     hr_parts = re.split(r"\n\s*---+\s*\n", masked)
     if len(hr_parts) > 1:
         return [_unmask_code_fences(p, blocks).strip() for p in hr_parts if p.strip()]
 
     lines = masked.split("\n")
 
-    # 2. Markdown task list `- [ ] ...` or `- [x] ...`
     checklist_re = re.compile(r"^\s*[-*+]\s*\[[ xX]?\]\s+(.+)$")
     if sum(1 for ln in lines if checklist_re.match(ln)) >= 2:
         items: List[str] = []
@@ -394,7 +633,6 @@ def split_batch_text(raw_text: str) -> List[str]:
             items.append(_unmask_code_fences("\n".join(current), blocks).strip())
         return [it for it in items if it]
 
-    # 3. Numbered list `1. ...` / `2) ...`
     numbered_re = re.compile(r"^\s*(\d+)[.)、]\s+(.+)$")
     if sum(1 for ln in lines if numbered_re.match(ln)) >= 2:
         items = []
@@ -411,7 +649,6 @@ def split_batch_text(raw_text: str) -> List[str]:
             items.append(_unmask_code_fences("\n".join(current), blocks).strip())
         return [it.strip() for it in items if it.strip()]
 
-    # 4. Bullet list `- ...` / `* ...` / `• ...`
     bullet_re = re.compile(r"^\s*[-*•]\s+(.+)$")
     if sum(1 for ln in lines if bullet_re.match(ln)) >= 2:
         items = []
@@ -428,7 +665,6 @@ def split_batch_text(raw_text: str) -> List[str]:
             items.append(_unmask_code_fences("\n".join(current), blocks).strip())
         return [it for it in items if it]
 
-    # 5. Double-newline paragraphs, or single non-empty lines
     paragraphs = [
         _unmask_code_fences(p, blocks).strip()
         for p in re.split(r"\n\s*\n", masked)
@@ -453,8 +689,56 @@ def clean_session_title(raw_input: str, fallback_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# High-Level Queue Operations
+# High-Level Queue & Echo Operations
 # ---------------------------------------------------------------------------
+
+
+def stage_pending_echo(
+    target_session_id: str,
+    prompt: str,
+    note: str = "",
+    attachments: Optional[List[Dict[str, Any]]] = None,
+    via: str = "ui_send",
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    sess_id = str(target_session_id or "").strip()
+    mat_atts = materialize_attachments_for_session(attachments or [], sess_id or None)
+
+    def _op(state: Dict[str, Any]) -> Dict[str, Any]:
+        lang = "en" if state["settings"].get("lang") == "en" else "zh"
+        dispatch_text = build_dispatch_prompt(prompt, mat_atts, lang=lang)
+        echo_id = make_id("echo")
+        if sess_id and SESSION_ID_RE.match(sess_id) and state["settings"].get("echoToChat", True):
+            entry = {
+                "echoId": echo_id,
+                "prompt": str(prompt or "").strip(),
+                "note": str(note or "").strip(),
+                "attachments": mat_atts,
+                "via": via,
+                "createdAtEpoch": time.time(),
+            }
+            bucket = state["pendingEcho"].setdefault(sess_id, [])
+            bucket.append(entry)
+        return {
+            "echoId": echo_id,
+            "dispatchText": dispatch_text,
+            "attachments": mat_atts,
+        }
+
+    return mutate_state(_op)
+
+
+def cancel_pending_echo(target_session_id: str, echo_id: str) -> Tuple[Dict[str, Any], None]:
+    sess_id = str(target_session_id or "").strip()
+
+    def _op(state: Dict[str, Any]) -> None:
+        if sess_id in state["pendingEcho"]:
+            state["pendingEcho"][sess_id] = [
+                e for e in state["pendingEcho"][sess_id] if e.get("echoId") != echo_id
+            ]
+            if not state["pendingEcho"][sess_id]:
+                state["pendingEcho"].pop(sess_id, None)
+
+    return mutate_state(_op)
 
 
 def add_items(
@@ -464,20 +748,25 @@ def add_items(
     priority: str = "normal",
     status: str = "ready",
     note: str = "",
+    attachments: Optional[List[Dict[str, Any]]] = None,
     source: str = "ui",
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     norm_scope = normalize_scope(scope)
     prio = priority if priority in VALID_PRIORITIES else "normal"
     st = status if status in VALID_STATUSES else "ready"
+    norm_atts = normalize_attachments(attachments or [])
     cleaned_prompts = [str(p).strip() for p in prompts if str(p).strip()]
+
+    if not cleaned_prompts and norm_atts:
+        cleaned_prompts = ["请查看附带的图片/文件并处理。"]
     if not cleaned_prompts:
-        raise ValueError("待入队提示词内容不能为空")
+        raise ValueError("待入队提示词或附件不能为空")
 
     def _op(state: Dict[str, Any]) -> List[Dict[str, Any]]:
         q = ensure_queue(state, norm_scope)
         now = utc_now_iso()
         created: List[Dict[str, Any]] = []
-        for p in cleaned_prompts:
+        for idx, p in enumerate(cleaned_prompts):
             created.append(
                 {
                     "id": make_id("fq"),
@@ -485,6 +774,7 @@ def add_items(
                     "note": str(note or "").strip(),
                     "priority": prio,
                     "status": st,
+                    "attachments": copy.deepcopy(norm_atts) if idx == 0 else [],
                     "source": source,
                     "createdAt": now,
                     "updatedAt": now,
@@ -530,7 +820,6 @@ def reorder_items(
                 if oid in by_id and oid not in seen:
                     reordered.append(by_id[oid])
                     seen.add(oid)
-            # Keep any items not mentioned at the end so nothing is ever lost
             for it in items:
                 if it["id"] not in seen:
                     reordered.append(it)
@@ -567,6 +856,7 @@ def update_item(
     note: Optional[str] = None,
     priority: Optional[str] = None,
     status: Optional[str] = None,
+    attachments: Optional[List[Dict[str, Any]]] = None,
     target_scope: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     norm_scope = normalize_scope(scope)
@@ -579,11 +869,13 @@ def update_item(
 
         item = q["items"][idx]
         now = utc_now_iso()
+        if attachments is not None:
+            item["attachments"] = normalize_attachments(attachments)
         if prompt is not None:
             cleaned = str(prompt).strip()
-            if not cleaned:
+            if not cleaned and not item.get("attachments"):
                 raise ValueError("提示词内容不能为空")
-            item["prompt"] = cleaned
+            item["prompt"] = cleaned or "请查看附带的图片/文件并处理。"
         if note is not None:
             item["note"] = str(note).strip()
         if priority is not None:
@@ -688,7 +980,7 @@ def set_queue_paused(
 def update_settings(patch: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     def _op(state: Dict[str, Any]) -> Dict[str, Any]:
         s = state["settings"]
-        for key in ("pauseOnError", "requireFullyIdle", "consumeGlobalQueue"):
+        for key in ("pauseOnError", "requireFullyIdle", "consumeGlobalQueue", "echoToChat"):
             if isinstance(patch.get(key), bool):
                 s[key] = patch[key]
         if patch.get("theme") in ("auto", "dark", "light"):
@@ -698,7 +990,11 @@ def update_settings(patch: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, An
         if isinstance(patch.get("recipes"), list):
             cleaned = []
             for r in patch["recipes"][:20]:
-                if isinstance(r, dict) and str(r.get("label", "")).strip() and str(r.get("prompt", "")).strip():
+                if (
+                    isinstance(r, dict)
+                    and str(r.get("label", "")).strip()
+                    and str(r.get("prompt", "")).strip()
+                ):
                     cleaned.append(
                         {
                             "id": str(r.get("id") or make_id("rcp")),
@@ -734,7 +1030,6 @@ def pop_for_dispatch(
 
         popped_item: Optional[Dict[str, Any]] = None
         popped_from_scope: Optional[str] = None
-        remaining_ready = 0
 
         for sc in scopes_to_check:
             q = ensure_queue(state, sc)
@@ -758,7 +1053,6 @@ def pop_for_dispatch(
         if not popped_item:
             return None
 
-        # Calculate remaining ready count across active session + optional global
         session_q = ensure_queue(state, norm_scope)
         remaining_ready = sum(
             1 for it in session_q["items"] if it.get("status") == "ready"
@@ -780,6 +1074,7 @@ def pop_for_dispatch(
             "prompt": popped_item["prompt"],
             "note": popped_item.get("note", ""),
             "priority": popped_item.get("priority", "normal"),
+            "attachments": normalize_attachments(popped_item.get("attachments")),
             "fromScope": popped_from_scope,
             "targetSessionId": target_session_id or (norm_scope if norm_scope != "global" else ""),
             "dispatchedVia": via,
@@ -819,6 +1114,7 @@ def requeue_history_item(
             "note": str(found.get("note") or "").strip(),
             "priority": prio,
             "status": "ready",
+            "attachments": normalize_attachments(found.get("attachments")),
             "source": "requeue",
             "createdAt": now,
             "updatedAt": now,
@@ -847,9 +1143,13 @@ def record_direct_history(
     via: str = "steer_now",
     note: str = "",
     priority: str = "high",
+    attachments: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     norm_scope = normalize_scope(scope)
+    norm_atts = normalize_attachments(attachments or [])
     cleaned = str(prompt or "").strip()
+    if not cleaned and norm_atts:
+        cleaned = "请查看附带的图片/文件并处理。"
     if not cleaned:
         raise ValueError("提示词内容不能为空")
 
@@ -860,6 +1160,7 @@ def record_direct_history(
             "prompt": cleaned,
             "note": str(note or "").strip(),
             "priority": priority if priority in VALID_PRIORITIES else "high",
+            "attachments": norm_atts,
             "fromScope": norm_scope,
             "targetSessionId": str(target_session_id or ""),
             "dispatchedVia": via,

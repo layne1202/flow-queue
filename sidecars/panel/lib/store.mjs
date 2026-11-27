@@ -1,9 +1,7 @@
 /**
- * FlowQueue Atomic Store & AgentAPI Bridge (Node.js ESM, Zero Dependencies)
+ * FlowQueue Atomic Store, Attachment Manager & AgentAPI Bridge (v1.1.0, Node.js ESM)
  *
- * Shares the exact same `state.json` + `state.lock` POSIX atomic protocol as
- * `scripts/queue_store.py` so the Sidecar Web UI, `Stop` Hook, and MCP Server
- * stay 100% synchronized without race conditions.
+ * 100% schema & POSIX lockfile compatible with `scripts/queue_store.py`.
  */
 
 import fs from 'node:fs';
@@ -13,10 +11,34 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 
 const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+const ATTACHMENT_ID_RE = /^fqatt_[a-zA-Z0-9_-]{4,64}$/;
 const VALID_PRIORITIES = new Set(['normal', 'high', 'check']);
 const VALID_STATUSES = new Set(['ready', 'held']);
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.bmp']);
+
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024; // 20 MB
 const MAX_HISTORY = 60;
 const MAX_TRASH = 20;
+const ECHO_TTL_SECONDS = 180;
+
+const MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.bmp': 'image/bmp',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+};
 
 const DEFAULT_RECIPES = [
   {
@@ -72,6 +94,12 @@ export function resolveStateDir() {
   return dir;
 }
 
+export function resolveUploadsDir() {
+  const dir = path.join(resolveStateDir(), 'uploads');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 export function getStatePaths() {
   const dir = resolveStateDir();
   return {
@@ -98,6 +126,170 @@ export function makeId(prefix = 'fq') {
   return `${prefix}_${stamp}_${rand}`;
 }
 
+export function sanitizeFilename(name) {
+  let base = path.basename(String(name || 'attachment').trim());
+  base = base.replace(/[\x00-\x1f/\\:*?"<>|]+/g, '_').replace(/^[ ._]+|[ ._]+$/g, '');
+  if (!base) base = 'attachment.bin';
+  if (base.length > 80) {
+    const ext = path.extname(base);
+    const stem = path.basename(base, ext);
+    base = stem.slice(0, Math.max(1, 80 - ext.length)) + ext;
+  }
+  return base;
+}
+
+function guessMime(filename, explicitMime = '') {
+  if (explicitMime && String(explicitMime).trim()) return String(explicitMime).trim();
+  const ext = path.extname(filename).toLowerCase();
+  return MIME_BY_EXT[ext] || 'application/octet-stream';
+}
+
+export function normalizeAttachments(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  for (const item of rawList.slice(0, 16)) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.id || '').trim();
+    const filePath = String(item.path || '').trim();
+    if (!id || !filePath) continue;
+    const name = sanitizeFilename(item.name || path.basename(filePath));
+    const mimeType = guessMime(name, item.mimeType);
+    const ext = path.extname(name).toLowerCase();
+    const isImage = Boolean(item.isImage) || mimeType.startsWith('image/') || IMAGE_EXTS.has(ext);
+    out.push({
+      id,
+      name,
+      mimeType,
+      size: Number(item.size || 0),
+      path: filePath,
+      isImage,
+    });
+  }
+  return out;
+}
+
+export function saveUploadedAttachment({ filename, dataBase64, mimeType = '' }) {
+  const raw = String(dataBase64 || '').trim();
+  if (!raw) {
+    const err = new Error('附件内容为空');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let b64Body = raw;
+  let detectedMime = String(mimeType || '').trim();
+  if (raw.startsWith('data:') && raw.includes(',')) {
+    const [hdr, rest] = raw.split(',', 2);
+    b64Body = rest;
+    if (!detectedMime && hdr.includes(';')) {
+      detectedMime = hdr.slice(5).split(';', 1)[0];
+    }
+  }
+
+  const buffer = Buffer.from(b64Body, 'base64');
+  if (buffer.length > MAX_ATTACHMENT_BYTES) {
+    const err = new Error('单个附件不能超过 20 MB (Max 20 MB per file)');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let safeName = sanitizeFilename(filename);
+  const finalMime = guessMime(safeName, detectedMime);
+  let ext = path.extname(safeName).toLowerCase();
+  if (!ext && finalMime.startsWith('image/')) {
+    const sub = finalMime.split('/')[1].split('+')[0];
+    ext = sub === 'jpeg' ? '.jpg' : `.${sub}`;
+    safeName += ext;
+  }
+
+  const id = makeId('fqatt');
+  const uploadsDir = resolveUploadsDir();
+  const destPath = path.join(uploadsDir, `${id}_${safeName}`);
+  fs.writeFileSync(destPath, buffer);
+
+  return {
+    id,
+    name: safeName,
+    mimeType: finalMime,
+    size: buffer.length,
+    path: destPath,
+    isImage: finalMime.startsWith('image/') || IMAGE_EXTS.has(ext),
+  };
+}
+
+export function resolveAttachmentById(attId) {
+  const cleaned = String(attId || '').trim();
+  if (!ATTACHMENT_ID_RE.test(cleaned)) return null;
+  const uploadsDir = fs.realpathSync(resolveUploadsDir());
+  const entries = fs.readdirSync(uploadsDir);
+  const match = entries.find((f) => f.startsWith(`${cleaned}_`));
+  if (!match) return null;
+  const full = fs.realpathSync(path.join(uploadsDir, match));
+  if (path.dirname(full) !== uploadsDir || !fs.statSync(full).isFile()) return null;
+  return {
+    filePath: full,
+    mimeType: guessMime(match),
+    ext: path.extname(match).toLowerCase(),
+  };
+}
+
+export function materializeAttachmentsForSession(attachments, sessionId) {
+  const norm = normalizeAttachments(attachments);
+  if (!norm.length || !sessionId || !SESSION_ID_RE.test(sessionId)) return norm;
+
+  const brainSessionDir = path.join(getAppDataDir(), 'brain', sessionId);
+  if (!fs.existsSync(brainSessionDir) || !fs.statSync(brainSessionDir).isDirectory()) {
+    return norm;
+  }
+
+  const destDir = path.join(brainSessionDir, '.flow_queue_uploads');
+  fs.mkdirSync(destDir, { recursive: true });
+
+  return norm.map((att) => {
+    const copy = { ...att };
+    if (fs.existsSync(att.path) && fs.statSync(att.path).isFile()) {
+      const target = path.join(destDir, `${att.id}_${sanitizeFilename(att.name)}`);
+      if (!fs.existsSync(target)) {
+        try {
+          fs.copyFileSync(att.path, target);
+          copy.path = target;
+        } catch {
+          // keep original path
+        }
+      } else {
+        copy.path = target;
+      }
+    }
+    return copy;
+  });
+}
+
+export function buildDispatchPrompt(prompt, attachments, lang = 'zh') {
+  const base = String(prompt || '').trim();
+  const atts = normalizeAttachments(attachments);
+  if (!atts.length) return base;
+
+  const lines = ['<ATTACHED_FILES>'];
+  if (lang === 'en') {
+    lines.push(
+      'The user attached the following local file(s)/image(s) to this request. ' +
+        'You MUST call `read_file` on each path below to inspect them before answering:'
+    );
+    for (const a of atts) {
+      lines.push(`- [${a.isImage ? 'Image' : 'File'}: ${a.name} (${a.mimeType})]: ${a.path}`);
+    }
+  } else {
+    lines.push(
+      '用户随本条指令附带了以下本地图片/附件文件，请务必先调用 `read_file` 工具读取对应路径查看内容后再回答：'
+    );
+    for (const a of atts) {
+      lines.push(`- [${a.isImage ? '图片' : '附件'}: ${a.name} (${a.mimeType})]: ${a.path}`);
+    }
+  }
+  lines.push('</ATTACHED_FILES>');
+  return base ? `${base}\n\n${lines.join('\n')}` : lines.join('\n');
+}
+
 function defaultQueueObj(scope, title = '') {
   const now = new Date().toISOString();
   return {
@@ -119,6 +311,7 @@ export function defaultState() {
       pauseOnError: true,
       requireFullyIdle: true,
       consumeGlobalQueue: true,
+      echoToChat: true,
       theme: 'auto',
       lang: 'auto',
       recipes: structuredClone(DEFAULT_RECIPES),
@@ -127,6 +320,7 @@ export function defaultState() {
       global: defaultQueueObj('global', '全局共享待办池'),
     },
     sessions: {},
+    pendingEcho: {},
     history: [],
     trash: [],
   };
@@ -141,12 +335,13 @@ export function ensureStateShape(raw) {
     settings: structuredClone(base.settings),
     queues: {},
     sessions: {},
+    pendingEcho: {},
     history: [],
     trash: [],
   };
 
   if (raw.settings && typeof raw.settings === 'object') {
-    for (const k of ['pauseOnError', 'requireFullyIdle', 'consumeGlobalQueue']) {
+    for (const k of ['pauseOnError', 'requireFullyIdle', 'consumeGlobalQueue', 'echoToChat']) {
       if (typeof raw.settings[k] === 'boolean') state.settings[k] = raw.settings[k];
     }
     if (['auto', 'dark', 'light'].includes(raw.settings.theme)) {
@@ -183,13 +378,17 @@ export function ensureStateShape(raw) {
       qObj.updatedAt = String(qVal.updatedAt || state.updatedAt);
       qObj.items = Array.isArray(qVal.items)
         ? qVal.items
-            .filter((it) => it && String(it.prompt || '').trim())
+            .filter((it) => {
+              if (!it || typeof it !== 'object') return false;
+              return Boolean(String(it.prompt || '').trim()) || (Array.isArray(it.attachments) && it.attachments.length > 0);
+            })
             .map((it) => ({
               id: String(it.id || makeId('fq')),
-              prompt: String(it.prompt).trim(),
+              prompt: String(it.prompt || '').trim() || '请查看附带的图片/文件并处理。',
               note: String(it.note || '').trim(),
               priority: VALID_PRIORITIES.has(it.priority) ? it.priority : 'normal',
               status: VALID_STATUSES.has(it.status) ? it.status : 'ready',
+              attachments: normalizeAttachments(it.attachments),
               source: String(it.source || 'ui'),
               createdAt: String(it.createdAt || qObj.updatedAt),
               updatedAt: String(it.updatedAt || qObj.updatedAt),
@@ -215,6 +414,17 @@ export function ensureStateShape(raw) {
         lastTerminationReason: String(sVal.lastTerminationReason || ''),
         updatedAt: String(sVal.updatedAt || state.updatedAt),
       };
+    }
+  }
+
+  if (raw.pendingEcho && typeof raw.pendingEcho === 'object') {
+    const nowEpoch = Date.now() / 1000;
+    for (const [sid, entries] of Object.entries(raw.pendingEcho)) {
+      if (!SESSION_ID_RE.test(sid) || !Array.isArray(entries)) continue;
+      const valid = entries.filter(
+        (e) => e && typeof e === 'object' && nowEpoch - Number(e.createdAtEpoch || nowEpoch) < ECHO_TTL_SECONDS
+      );
+      if (valid.length > 0) state.pendingEcho[sid] = valid.slice(0, 10);
     }
   }
 
@@ -247,7 +457,7 @@ async function withStateLock(lockPath, fn, timeoutMs = 3000) {
           continue;
         }
       } catch {
-        // lock already released
+        // lock released
       }
       if (Date.now() >= deadline) {
         throw new Error('等待队列状态锁超时，请稍后重试');
@@ -300,7 +510,7 @@ export function discoverBrainSessions(existingSessions = {}) {
       }
     }
   } catch {
-    // ignore brain discovery errors
+    // ignore
   }
   return merged;
 }
@@ -518,7 +728,52 @@ export async function executeQueueAction(data = {}) {
     return { parts, count: parts.length };
   }
 
+  if (action === 'upload_attachment') {
+    const attachment = saveUploadedAttachment({
+      filename: data.filename || 'attachment',
+      dataBase64: data.dataBase64 || '',
+      mimeType: data.mimeType || '',
+    });
+    return { attachment };
+  }
+
+  if (action === 'stage_echo') {
+    const sessId = String(data.targetSessionId || '').trim();
+    const matAtts = materializeAttachmentsForSession(data.attachments || [], sessId || null);
+    const { state, result } = await mutateState((s) => {
+      const lang = s.settings.lang === 'en' ? 'en' : 'zh';
+      const dispatchText = buildDispatchPrompt(data.prompt || '', matAtts, lang);
+      const echoId = makeId('echo');
+      if (sessId && SESSION_ID_RE.test(sessId) && s.settings.echoToChat !== false) {
+        if (!s.pendingEcho[sessId]) s.pendingEcho[sessId] = [];
+        s.pendingEcho[sessId].push({
+          echoId,
+          prompt: String(data.prompt || '').trim(),
+          note: String(data.note || '').trim(),
+          attachments: matAtts,
+          via: String(data.via || 'ui_send'),
+          createdAtEpoch: Date.now() / 1000,
+        });
+      }
+      return { echoId, dispatchText, attachments: matAtts };
+    });
+    return { state, ...result };
+  }
+
+  if (action === 'cancel_echo') {
+    const sessId = String(data.targetSessionId || '').trim();
+    const echoId = String(data.echoId || '').trim();
+    const { state } = await mutateState((s) => {
+      if (s.pendingEcho[sessId]) {
+        s.pendingEcho[sessId] = s.pendingEcho[sessId].filter((e) => e.echoId !== echoId);
+        if (s.pendingEcho[sessId].length === 0) delete s.pendingEcho[sessId];
+      }
+    });
+    return { state };
+  }
+
   if (action === 'add') {
+    const normAtts = normalizeAttachments(data.attachments || []);
     let prompts = [];
     if (Array.isArray(data.prompts)) {
       prompts = data.prompts.map((p) => String(p || '').trim()).filter(Boolean);
@@ -527,8 +782,11 @@ export async function executeQueueAction(data = {}) {
     } else if (String(data.prompt || '').trim()) {
       prompts = [String(data.prompt).trim()];
     }
+    if (prompts.length === 0 && normAtts.length > 0) {
+      prompts = ['请查看附带的图片/文件并处理。'];
+    }
     if (prompts.length === 0) {
-      const err = new Error('请输入至少一条非空任务提示词');
+      const err = new Error('请输入提示词或添加附件');
       err.statusCode = 400;
       throw err;
     }
@@ -541,12 +799,13 @@ export async function executeQueueAction(data = {}) {
     const { state, result } = await mutateState((s) => {
       const q = ensureQueue(s, scope);
       const now = new Date().toISOString();
-      const created = prompts.map((p) => ({
+      const created = prompts.map((p, idx) => ({
         id: makeId('fq'),
         prompt: p,
         note,
         priority: prio,
         status: st,
+        attachments: idx === 0 ? structuredClone(normAtts) : [],
         source: data.batch ? 'batch' : String(data.source || 'ui'),
         createdAt: now,
         updatedAt: now,
@@ -628,14 +887,17 @@ export async function executeQueueAction(data = {}) {
       }
       const item = q.items[idx];
       const now = new Date().toISOString();
+      if (data.attachments !== undefined) {
+        item.attachments = normalizeAttachments(data.attachments);
+      }
       if (data.prompt !== undefined) {
         const cleaned = String(data.prompt).trim();
-        if (!cleaned) {
+        if (!cleaned && (!item.attachments || item.attachments.length === 0)) {
           const err = new Error('提示词内容不能为空');
           err.statusCode = 400;
           throw err;
         }
-        item.prompt = cleaned;
+        item.prompt = cleaned || '请查看附带的图片/文件并处理。';
       }
       if (data.note !== undefined) item.note = String(data.note).trim();
       if (data.priority !== undefined && VALID_PRIORITIES.has(data.priority)) {
@@ -732,7 +994,7 @@ export async function executeQueueAction(data = {}) {
 
   if (action === 'settings') {
     const { state, result } = await mutateState((s) => {
-      for (const k of ['pauseOnError', 'requireFullyIdle', 'consumeGlobalQueue']) {
+      for (const k of ['pauseOnError', 'requireFullyIdle', 'consumeGlobalQueue', 'echoToChat']) {
         if (typeof data[k] === 'boolean') s.settings[k] = data[k];
       }
       if (['auto', 'dark', 'light'].includes(data.theme)) {
@@ -784,6 +1046,7 @@ export async function executeQueueAction(data = {}) {
         prompt: popped.prompt,
         note: popped.note || '',
         priority: popped.priority || 'normal',
+        attachments: normalizeAttachments(popped.attachments),
         fromScope,
         targetSessionId: String(data.targetSessionId || (scope !== 'global' ? scope : '')),
         dispatchedVia: String(data.via || 'ui_send'),
@@ -812,6 +1075,7 @@ export async function executeQueueAction(data = {}) {
         note: found.note || '',
         priority: VALID_PRIORITIES.has(found.priority) ? found.priority : 'normal',
         status: 'ready',
+        attachments: normalizeAttachments(found.attachments),
         source: 'requeue',
         createdAt: now,
         updatedAt: now,
@@ -832,7 +1096,8 @@ export async function executeQueueAction(data = {}) {
   }
 
   if (action === 'record_history') {
-    const cleaned = String(data.prompt || '').trim();
+    const normAtts = normalizeAttachments(data.attachments || []);
+    const cleaned = String(data.prompt || '').trim() || (normAtts.length ? '请查看附带的图片/文件并处理。' : '');
     if (!cleaned) {
       const err = new Error('提示词内容不能为空');
       err.statusCode = 400;
@@ -845,6 +1110,7 @@ export async function executeQueueAction(data = {}) {
         prompt: cleaned,
         note: String(data.note || '').trim(),
         priority: VALID_PRIORITIES.has(data.priority) ? data.priority : 'high',
+        attachments: normAtts,
         fromScope: scope,
         targetSessionId: String(data.targetSessionId || ''),
         dispatchedVia: String(data.via || 'steer_now'),
@@ -878,25 +1144,6 @@ export async function executeQueueAction(data = {}) {
       prompt: data.prompt || '',
       title: data.title || '',
     });
-    if (data.recordHistory) {
-      const { state } = await mutateState((s) => {
-        const now = new Date().toISOString();
-        s.history = [
-          {
-            id: makeId('steer'),
-            prompt: String(data.prompt || '').trim(),
-            note: '',
-            priority: 'high',
-            fromScope: scope,
-            targetSessionId: String(data.targetSessionId || ''),
-            dispatchedVia: data.mode === 'new-conversation' ? 'new_session' : 'steer_now',
-            dispatchedAt: now,
-          },
-          ...s.history.slice(0, MAX_HISTORY - 1),
-        ];
-      });
-      return { ...dispatchRes, state };
-    }
     return dispatchRes;
   }
 

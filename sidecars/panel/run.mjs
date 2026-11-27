@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 /**
- * FlowQueue Sidecar Entrypoint (`run.mjs`)
+ * FlowQueue Sidecar Entrypoint (`run.mjs` — v1.1.0)
  *
- * Uses Antigravity's native `sidecar_sdk` (`SidecarApp`, `Response`) when launched
- * inside Antigravity, with automatic fallback to standalone `node:http` for local
- * testing or browser debugging.
+ * Serves the Auxiliary Pane Web UI, Queue Action RPCs, and Attachment Thumbnails.
  */
 
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { executeQueueAction, readStateWithSessions } from './lib/store.mjs';
+import {
+  executeQueueAction,
+  readStateWithSessions,
+  resolveAttachmentById,
+} from './lib/store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -106,9 +108,35 @@ if (SidecarAppClass && SidecarResponseClass) {
   );
 
   app.api(
+    '/api/attachment',
+    withErrorHandling((data) => {
+      const found = resolveAttachmentById(data.id);
+      if (!found) {
+        const err = new Error('Attachment not found');
+        err.statusCode = 404;
+        throw err;
+      }
+      const headers = {
+        'Cache-Control': 'private, max-age=3600',
+        'X-Content-Type-Options': 'nosniff',
+      };
+      if (found.ext === '.svg') {
+        headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
+      }
+      return new SidecarResponseClass(fs.readFileSync(found.filePath), {
+        contentType: found.mimeType,
+        status: 200,
+        headers,
+      });
+    }),
+    'GET'
+  );
+
+  app.api(
     '/api/health',
     () => ({
       status: 'ok',
+      version: '1.1.0',
       mode: 'sidecar_sdk',
       uptime: process.uptime(),
       timestamp: new Date().toISOString(),
@@ -137,7 +165,6 @@ if (SidecarAppClass && SidecarResponseClass) {
 
   await app.run();
 } else {
-  // Standalone Node HTTP server fallback
   const port = Number(process.env.PORT || process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || 4399);
   const server = http.createServer(async (req, res) => {
     try {
@@ -151,7 +178,7 @@ if (SidecarAppClass && SidecarResponseClass) {
       }
       if (req.method === 'GET' && p === '/preload.js') {
         res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-        res.end('/* standalone mode: window.sidecar optional */\n');
+        res.end('/* standalone mode */\n');
         return;
       }
       if (req.method === 'GET' && p === '/app.js') {
@@ -169,9 +196,27 @@ if (SidecarAppClass && SidecarResponseClass) {
         res.end(fs.readFileSync(path.join(pluginRoot, 'assets', 'logo.svg'), 'utf-8'));
         return;
       }
+      if (req.method === 'GET' && p === '/api/attachment') {
+        const found = resolveAttachmentById(url.searchParams.get('id'));
+        if (!found) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Attachment not found' }));
+          return;
+        }
+        const headers = {
+          'Content-Type': found.mimeType,
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (found.ext === '.svg') {
+          headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
+        }
+        res.writeHead(200, headers);
+        res.end(fs.readFileSync(found.filePath));
+        return;
+      }
       if (req.method === 'GET' && p === '/api/health') {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ status: 'ok', mode: 'standalone_http', port }));
+        res.end(JSON.stringify({ status: 'ok', version: '1.1.0', mode: 'standalone_http', port }));
         return;
       }
       if (req.method === 'GET' && p === '/api/state') {

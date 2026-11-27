@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """
-Standalone Local Web Preview Server for FlowQueue (`preview_server.py`)
-
-Allows previewing, developing, and testing the exact Aux Pane Web UI in any browser
-(e.g. `python3 scripts/preview_server.py --port 4399`) without needing Node.js installed.
+Standalone Local Web Preview Server for FlowQueue (`preview_server.py` — v1.1.0)
 """
 
 from __future__ import annotations
@@ -24,18 +21,21 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from queue_cli import run_action  # noqa: E402
-from queue_store import read_state  # noqa: E402
+from queue_store import read_state, resolve_attachment_file_by_id  # noqa: E402
 
 
 class FlowQueueHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
 
-    def _send(self, status: int, body: bytes, content_type: str) -> None:
+    def _send(self, status: int, body: bytes, content_type: str, extra_headers: Dict[str, str] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -57,6 +57,19 @@ class FlowQueueHandler(http.server.BaseHTTPRequestHandler):
             return
         if p == "/assets/logo.svg":
             self._send(200, (PLUGIN_ROOT / "assets" / "logo.svg").read_bytes(), "image/svg+xml")
+            return
+        if p == "/api/attachment":
+            qs = urllib.parse.parse_qs(parsed.query)
+            att_id = (qs.get("id") or [""])[0]
+            resolved = resolve_attachment_file_by_id(att_id)
+            if not resolved:
+                self._send(404, b'{"error":"Attachment not found"}', "application/json")
+                return
+            file_path, mime = resolved
+            hdrs = {"X-Content-Type-Options": "nosniff"}
+            if file_path.suffix.lower() == ".svg":
+                hdrs["Content-Security-Policy"] = "default-src 'none'; sandbox"
+            self._send(200, file_path.read_bytes(), mime, hdrs)
             return
         if p == "/api/health":
             self._send(200, json.dumps({"status": "ok", "mode": "python_preview"}).encode(), "application/json")

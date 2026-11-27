@@ -147,7 +147,12 @@ class FlowQueueTestSuite(unittest.TestCase):
             # Strip hashbang, `import ...`, `export `, and mock `import.meta.url` to syntax-check ESM bodies
             for name, src in [("store.mjs", store_mjs), ("run.mjs", run_mjs)]:
                 transformed = re.sub(r"^#!.*$", "", src, flags=re.M)
-                transformed = re.sub(r"^\s*import\s+.*?;\s*$", "", transformed, flags=re.M)
+                transformed = re.sub(
+                    r"^\s*import\s+[\s\S]*?from\s+['\"][^'\"]+['\"];\s*$",
+                    "",
+                    transformed,
+                    flags=re.M,
+                )
                 transformed = re.sub(
                     r"^\s*export\s+(async\s+function|function|const)",
                     r"\1",
@@ -563,6 +568,98 @@ class FlowQueueTestSuite(unittest.TestCase):
             resp = json.loads(mcp_proc.stdout.strip())
             self.assertEqual(resp["id"], 99)
             self.assertEqual(resp["result"]["serverInfo"]["name"], "flow-queue")
+
+    # ------------------------------------------------------------------
+    # 9. Multimodal Attachments & Left-Chat Inline Echo (`v1.1.0`)
+    # ------------------------------------------------------------------
+    def test_09_attachments_and_left_chat_echo(self) -> None:
+        hook_script = SCRIPTS_DIR / "stop_hook.py"
+        env = {**os.environ, "FLOW_QUEUE_STATE_DIR": self._tmp.name}
+
+        def invoke_hook(event: str, payload: dict) -> dict:
+            p = subprocess.run(
+                [sys.executable, str(hook_script), "--event", event],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            return json.loads(p.stdout)
+
+        # 1x1 PNG base64
+        tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        att = queue_store.save_uploaded_attachment("ui_bug.png", tiny_png, "image/png")
+        self.assertTrue(att["isImage"])
+        self.assertTrue(pathlib.Path(att["path"]).is_file())
+
+        # Verify HTTP preview server serves `/api/attachment?id=...`
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), preview_server.FlowQueueHandler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/attachment?id={att['id']}", timeout=3
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("Content-Type"), "image/png")
+                self.assertGreater(len(resp.read()), 20)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Test manual `stage_echo` -> `PreInvocation` inline `user_markdown` rendering
+        conv_id = "sess_echo_test_01"
+        _, staged = queue_store.stage_pending_echo(
+            target_session_id=conv_id,
+            prompt="检查截图里的按钮对齐",
+            note="优先看移动端",
+            attachments=[att],
+            via="steer_now",
+        )
+        self.assertIn("<ATTACHED_FILES>", staged["dispatchText"])
+        self.assertIn("ui_bug.png", staged["dispatchText"])
+
+        pre_out = invoke_hook(
+            "PreInvocation",
+            {"conversationId": conv_id, "lastUserInput": ""},
+        )
+        self.assertIn("injectSteps", pre_out)
+        step0 = pre_out["injectSteps"][0]["systemMessage"]
+        self.assertEqual(step0["systemMessage"], "")
+        self.assertIn("检查截图里的按钮对齐", step0["metadata"]["user_markdown"])
+        self.assertIn("ui_bug.png", step0["metadata"]["user_markdown"])
+
+        # Subsequent PreInvocation in same turn must NOT duplicate the echo!
+        pre_out_second = invoke_hook(
+            "PreInvocation",
+            {"conversationId": conv_id, "lastUserInput": ""},
+        )
+        self.assertEqual(pre_out_second, {})
+
+        # Test `Stop` hook auto-chaining an item with attachment -> stages echo for next PreInvocation!
+        queue_store.add_items(
+            conv_id,
+            ["修复截图中的间距"],
+            attachments=[att],
+        )
+        stop_out = invoke_hook(
+            "Stop",
+            {"conversationId": conv_id, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True},
+        )
+        self.assertEqual(stop_out["decision"], "continue")
+        self.assertIn("<ATTACHED_FILES>", stop_out["reason"])
+
+        next_pre = invoke_hook(
+            "PreInvocation",
+            {"conversationId": conv_id, "lastUserInput": ""},
+        )
+        self.assertIn("injectSteps", next_pre)
+        self.assertIn(
+            "修复截图中的间距",
+            next_pre["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"],
+        )
 
 
 if __name__ == "__main__":

@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """
-Command-line JSON utility for FlowQueue (`queue_cli.py`).
-Allows shell scripts, tests, and external tools to inspect or mutate the queue.
+Command-line JSON utility for FlowQueue (`queue_cli.py` — v1.1.0).
 """
 
 from __future__ import annotations
 
 import json
 import pathlib
-import sys
 import subprocess
+import sys
 from typing import Any, Dict
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -19,6 +18,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from queue_store import (  # noqa: E402
     SESSION_ID_RE,
     add_items,
+    cancel_pending_echo,
     clear_history,
     pop_for_dispatch,
     read_state,
@@ -26,9 +26,11 @@ from queue_store import (  # noqa: E402
     remove_items,
     reorder_items,
     requeue_history_item,
+    save_uploaded_attachment,
     set_all_items_status,
     set_queue_paused,
     split_batch_text,
+    stage_pending_echo,
     undo_last_delete,
     update_item,
     update_settings,
@@ -42,13 +44,36 @@ def run_action(action: str, data: Dict[str, Any]) -> Any:
     if action == "split_preview":
         parts = split_batch_text(str(data.get("text") or ""))
         return {"parts": parts, "count": len(parts)}
+    if action == "upload_attachment":
+        att = save_uploaded_attachment(
+            filename=str(data.get("filename") or "attachment"),
+            data_base64=str(data.get("dataBase64") or ""),
+            mime_type=str(data.get("mimeType") or ""),
+        )
+        return {"attachment": att}
+    if action == "stage_echo":
+        state, res = stage_pending_echo(
+            target_session_id=str(data.get("targetSessionId") or ""),
+            prompt=str(data.get("prompt") or ""),
+            note=str(data.get("note") or ""),
+            attachments=data.get("attachments"),
+            via=str(data.get("via") or "ui_send"),
+        )
+        return {"state": state, **res}
+    if action == "cancel_echo":
+        state, _ = cancel_pending_echo(
+            target_session_id=str(data.get("targetSessionId") or ""),
+            echo_id=str(data.get("echoId") or ""),
+        )
+        return {"state": state}
     if action == "add":
         prompts = data.get("prompts")
         if not isinstance(prompts, list):
             if data.get("batch"):
                 prompts = split_batch_text(str(data.get("prompt") or data.get("text") or ""))
             else:
-                prompts = [str(data.get("prompt") or "")]
+                raw_p = str(data.get("prompt") or "").strip()
+                prompts = [raw_p] if raw_p else []
         state, created = add_items(
             scope=scope,
             prompts=prompts,
@@ -56,6 +81,7 @@ def run_action(action: str, data: Dict[str, Any]) -> Any:
             priority=str(data.get("priority") or "normal"),
             status=str(data.get("status") or "ready"),
             note=str(data.get("note") or ""),
+            attachments=data.get("attachments"),
             source=str(data.get("source") or "cli"),
         )
         return {"state": state, "created": created}
@@ -69,50 +95,6 @@ def run_action(action: str, data: Dict[str, Any]) -> Any:
             reverse=bool(data.get("reverse", False)),
         )
         return {"state": state, "queue": q}
-    if action == "requeue_history":
-        state, created = requeue_history_item(
-            scope=scope,
-            history_id=str(data.get("historyId") or data.get("history_id") or ""),
-            position=str(data.get("position") or "end"),
-        )
-        return {"state": state, "created": created}
-    if action == "clear_history":
-        state, _ = clear_history()
-        return {"state": state}
-    if action == "record_history":
-        state, entry = record_direct_history(
-            scope=scope,
-            prompt=str(data.get("prompt") or ""),
-            target_session_id=str(data.get("targetSessionId") or ""),
-            via=str(data.get("via") or "steer_now"),
-            note=str(data.get("note") or ""),
-            priority=str(data.get("priority") or "high"),
-        )
-        return {"state": state, "entry": entry}
-    if action == "set_all_status":
-        state, q = set_all_items_status(scope=scope, status=str(data.get("status") or "ready"))
-        return {"state": state, "queue": q}
-    if action == "dispatch_agentapi":
-        prompt_txt = str(data.get("prompt") or "").strip()
-        if not prompt_txt:
-            raise ValueError("发送内容不能为空")
-        bin_path = pathlib.Path.home() / ".gemini" / "antigravity" / "bin" / "agentapi"
-        cmd_bin = str(bin_path) if bin_path.exists() else "agentapi"
-        mode = str(data.get("mode") or "send-message")
-        if mode == "new-conversation":
-            args = [cmd_bin, "new-conversation"]
-            if data.get("title"):
-                args.append(f"--title={str(data['title']).strip()[:60]}")
-            args.extend(["--", prompt_txt])
-        else:
-            sess_id = str(data.get("targetSessionId") or "").strip()
-            if not SESSION_ID_RE.match(sess_id):
-                raise ValueError("缺少有效会话 ID")
-            args = [cmd_bin, "send-message", sess_id, prompt_txt]
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=15, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(proc.stderr.strip() or f"agentapi exited {proc.returncode}")
-        return {"ok": True, "stdout": proc.stdout.strip()}
     if action == "update":
         state, item = update_item(
             scope=scope,
@@ -121,6 +103,7 @@ def run_action(action: str, data: Dict[str, Any]) -> Any:
             note=data.get("note"),
             priority=data.get("priority"),
             status=data.get("status"),
+            attachments=data.get("attachments"),
             target_scope=data.get("targetScope") or data.get("target_scope"),
         )
         return {"state": state, "item": item}
@@ -154,6 +137,51 @@ def run_action(action: str, data: Dict[str, Any]) -> Any:
             respect_paused=bool(data.get("respectPaused", False)),
         )
         return {"state": state, "popped": popped}
+    if action == "requeue_history":
+        state, created = requeue_history_item(
+            scope=scope,
+            history_id=str(data.get("historyId") or data.get("history_id") or ""),
+            position=str(data.get("position") or "end"),
+        )
+        return {"state": state, "created": created}
+    if action == "clear_history":
+        state, _ = clear_history()
+        return {"state": state}
+    if action == "record_history":
+        state, entry = record_direct_history(
+            scope=scope,
+            prompt=str(data.get("prompt") or ""),
+            target_session_id=str(data.get("targetSessionId") or ""),
+            via=str(data.get("via") or "steer_now"),
+            note=str(data.get("note") or ""),
+            priority=str(data.get("priority") or "high"),
+            attachments=data.get("attachments"),
+        )
+        return {"state": state, "entry": entry}
+    if action == "set_all_status":
+        state, q = set_all_items_status(scope=scope, status=str(data.get("status") or "ready"))
+        return {"state": state, "queue": q}
+    if action == "dispatch_agentapi":
+        prompt_txt = str(data.get("prompt") or "").strip()
+        if not prompt_txt:
+            raise ValueError("发送内容不能为空")
+        bin_path = pathlib.Path.home() / ".gemini" / "antigravity" / "bin" / "agentapi"
+        cmd_bin = str(bin_path) if bin_path.exists() else "agentapi"
+        mode = str(data.get("mode") or "send-message")
+        if mode == "new-conversation":
+            args = [cmd_bin, "new-conversation"]
+            if data.get("title"):
+                args.append(f"--title={str(data['title']).strip()[:60]}")
+            args.extend(["--", prompt_txt])
+        else:
+            sess_id = str(data.get("targetSessionId") or "").strip()
+            if not SESSION_ID_RE.match(sess_id):
+                raise ValueError("缺少有效会话 ID")
+            args = [cmd_bin, "send-message", sess_id, prompt_txt]
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=15, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or f"agentapi exited {proc.returncode}")
+        return {"ok": True, "stdout": proc.stdout.strip()}
     raise ValueError(f"Unknown action: {action}")
 
 

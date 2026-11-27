@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """
-Antigravity Lifecycle Hook Handler for FlowQueue (`PreInvocation` + `Stop`)
+Antigravity Lifecycle Hook Handler for FlowQueue (`PreInvocation` + `Stop`) — v1.1.0
 
-- `PreInvocation`: Records live session activity (`status: "running"`), workspace paths,
-  and human-readable session title from `lastUserInput` without touching internal logs.
+- `PreInvocation`:
+  1. Records live session activity (`status: "running"`), workspace paths, and title.
+  2. Pops any staged `pendingEcho[conversationId]` entries and injects inline
+     `metadata.user_markdown` steps so commands & attachments dispatched from FlowQueue
+     are ALWAYS visibly displayed in the left main chat stream (with 0 duplicate model tokens).
 - `Stop`:
-  1. Checks termination safety (`NO_TOOL_CALL`, `error`, `fullyIdle`).
-  2. Auto-pauses queue if `pauseOnError` is active and turn stopped due to error/cancel.
-  3. Atomically pops the #1 `ready` item (skipping `held` items!) from the active
-     conversation queue (or global fallback queue) and returns `{"decision": "continue", "reason": ...}`.
+  1. Auto-pauses queue on abnormal stops (`ERROR`, `USER_CANCELED`, etc.) when `pauseOnError` is true.
+  2. Waits safely while background tasks (`fullyIdle == false`) are running.
+  3. Atomically pops the #1 `ready` item (materializing any image/file attachments into the
+     conversation brain directory), stages a left-chat visual echo for the immediate next
+     `PreInvocation`, and returns `{"decision": "continue", "reason": ...}`.
 """
 
 from __future__ import annotations
@@ -17,17 +21,23 @@ import argparse
 import json
 import pathlib
 import sys
-from typing import Any, Dict
+import time
+from typing import Any, Dict, List
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from queue_store import (  # noqa: E402
+    ECHO_TTL_SECONDS,
     MAX_SESSIONS,
     SESSION_ID_RE,
+    build_dispatch_prompt,
     clean_session_title,
     ensure_queue,
+    format_echo_markdown,
+    make_id,
+    materialize_attachments_for_session,
     mutate_state,
     utc_now_iso,
 )
@@ -80,7 +90,7 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
         str(p) for p in (payload.get("workspacePaths") or []) if isinstance(p, str)
     ][:8]
 
-    def _op(state: Dict[str, Any]) -> None:
+    def _op(state: Dict[str, Any]) -> List[Dict[str, Any]]:
         now = utc_now_iso()
         existing = state["sessions"].get(conv_id)
         if existing:
@@ -106,7 +116,33 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
             if q["title"].startswith("会话 ") and state["sessions"][conv_id]["title"]:
                 q["title"] = state["sessions"][conv_id]["title"]
 
-    mutate_state(_op)
+        # Pop any staged FlowQueue visual echoes for left main chat inline rendering!
+        echoes = state.get("pendingEcho", {}).pop(conv_id, [])
+        if not echoes or not state["settings"].get("echoToChat", True):
+            return []
+
+        now_ts = time.time()
+        lang = "en" if is_english(state["settings"]) else "zh"
+        inject_steps: List[Dict[str, Any]] = []
+        for entry in echoes:
+            if (now_ts - float(entry.get("createdAtEpoch") or now_ts)) > ECHO_TTL_SECONDS:
+                continue
+            md = format_echo_markdown(entry, lang=lang)
+            inject_steps.append(
+                {
+                    "systemMessage": {
+                        "systemMessage": "",
+                        "metadata": {
+                            "user_markdown": md,
+                        },
+                    }
+                }
+            )
+        return inject_steps
+
+    _, steps = mutate_state(_op)
+    if steps:
+        return {"injectSteps": steps}
     return {}
 
 
@@ -127,7 +163,6 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
         now = utc_now_iso()
         settings = state["settings"]
 
-        # Update session tracking
         sess = state["sessions"].get(conv_id)
         if not sess:
             sess = {
@@ -189,7 +224,7 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
         if settings.get("requireFullyIdle", True) and fully_idle is False:
             return {}
 
-        # 4. Pop first `ready` item from conversation queue, else optional global queue
+        # 4. Pop first `ready` item
         candidate_scopes = [conv_id]
         if settings.get("consumeGlobalQueue", True):
             candidate_scopes.append("global")
@@ -213,7 +248,6 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
         if not popped_item:
             return {}
 
-        # Count remaining ready items
         rem_session = sum(
             1
             for it in (state["queues"].get(conv_id, {}).get("items") or [])
@@ -231,13 +265,34 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
         )
         remaining_total = rem_session + rem_global
 
-        # Record history & keep session marked running
+        # Materialize attachments into the active conversation's brain dir
+        mat_atts = materialize_attachments_for_session(
+            popped_item.get("attachments") or [], conv_id
+        )
+        lang = "en" if is_english(settings) else "zh"
+        full_prompt = build_dispatch_prompt(popped_item["prompt"], mat_atts, lang=lang)
+
+        # Stage visual echo so the very next `PreInvocation` renders it inline in left chat!
+        if settings.get("echoToChat", True):
+            echo_bucket = state["pendingEcho"].setdefault(conv_id, [])
+            echo_bucket.append(
+                {
+                    "echoId": make_id("echo"),
+                    "prompt": popped_item["prompt"],
+                    "note": popped_item.get("note", ""),
+                    "attachments": mat_atts,
+                    "via": "stop_hook",
+                    "createdAtEpoch": time.time(),
+                }
+            )
+
         sess["status"] = "running"
         hist_entry = {
             "id": popped_item["id"],
             "prompt": popped_item["prompt"],
             "note": popped_item.get("note", ""),
             "priority": popped_item.get("priority", "normal"),
+            "attachments": mat_atts,
             "fromScope": popped_scope,
             "targetSessionId": conv_id,
             "dispatchedVia": "stop_hook",
@@ -245,14 +300,14 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
         state["history"] = [hist_entry] + state["history"][:59]
 
-        if is_english(settings):
+        if lang == "en":
             scope_badge = "Session Queue" if popped_scope == conv_id else "Global Queue"
             note_line = f"\nNote: {popped_item['note']}" if popped_item.get("note") else ""
             reason_msg = (
                 f"[FlowQueue Auto-Continue · Source: {scope_badge} · Remaining Ready: {remaining_total}]"
                 f"{note_line}\n"
                 f"The previous turn finished cleanly. Execute the user's next queued request below and reply directly to the user:\n\n"
-                f"<USER_QUEUED_TASK>\n{popped_item['prompt']}\n</USER_QUEUED_TASK>"
+                f"<USER_QUEUED_TASK>\n{full_prompt}\n</USER_QUEUED_TASK>"
             )
         else:
             scope_badge = "当前会话队列" if popped_scope == conv_id else "全局共享队列"
@@ -263,8 +318,9 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
                 f"[FlowQueue 自动续接 · 来源：{scope_badge} · 队列剩余就绪：{remaining_total} 条]"
                 f"{note_line}\n"
                 f"上一轮任务已顺利完成。请将下方排队指令视为用户的新一轮正式请求直接执行并回复用户：\n\n"
-                f"<USER_QUEUED_TASK>\n{popped_item['prompt']}\n</USER_QUEUED_TASK>"
+                f"<USER_QUEUED_TASK>\n{full_prompt}\n</USER_QUEUED_TASK>"
             )
+
         return {
             "decision": "continue",
             "reason": reason_msg,

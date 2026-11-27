@@ -6,7 +6,7 @@
 
 **A Codex & Claude IDE-Inspired Visual Prompt Queue Plugin for Google Antigravity**
 
-60fps Pointer Drag-and-Drop · 1-Click Pin to #1 · Per-Item Hold · Fence-Safe Batch Split · Error Auto-Pause Guard · Auto Turn-Chaining · Live Bilingual UI (EN / 中文)
+60fps Whole-Card Drag-and-Drop · `⌘V` Image Paste & File Attachments · Inline Main-Chat Echo · Per-Item Hold · Fence-Safe Batch Split · Live Bilingual UI (EN / 中文)
 
 [**简体中文**](./README.md) · [**English**](./README.en.md) · [**Changelog**](./CHANGELOG.md) · [**MIT License**](./LICENSE)
 
@@ -24,7 +24,9 @@ Antigravity's built-in composer queue is strictly **FIFO** — you cannot drag q
 
 ## Key Highlights
 
-- **Silky-Smooth 60fps Reordering**: Custom pointer-event spring drag engine (zero conflict with text selection or inline editing), plus 1-click **`⤒ Top`**, `↑ / ↓`, `⇅ Reverse`, and keyboard card shortcuts (`Alt + ↑/↓/Home`).
+- **Silky-Smooth 60fps Whole-Card Reordering**: Drag anywhere on a card to reorder (zero conflict with buttons or inline editing), plus 1-click **`⤒ Top`**, `↑ / ↓`, `⇅ Reverse`, and keyboard card shortcuts (`Alt + ↑/↓/Home`).
+- **Multimodal Image & File Attachments**: Paste screenshots straight from clipboard (`⌘ + V`), drag-and-drop files from Finder, or pick files via `📎 Attach` (up to 20 MB/file), with live image thumbnails, lightbox zoom, and automatic multimodal `read_file` handoff.
+- **Inline Main-Chat Command Echo**: Uses Antigravity's `PreInvocation` `metadata.user_markdown` channel so prompts and attachment links dispatched from FlowQueue render visibly inline in the left conversation stream (with zero duplicate model tokens).
 - **Queue vs. Immediate Steer**:
   - `Enter`: Append to queue
   - `⌥ + Enter` (`Alt + Enter`): Pin straight to `#1` priority slot
@@ -41,7 +43,7 @@ Antigravity's built-in composer queue is strictly **FIFO** — you cannot drag q
 ## Installation
 
 ```bash
-git clone <your-repo-url> flow-queue
+git clone https://github.com/layne1202/flow-queue.git
 cd flow-queue
 sh ./install.sh
 ```

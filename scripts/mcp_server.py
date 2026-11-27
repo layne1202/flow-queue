@@ -389,7 +389,7 @@ def handle_rpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "capabilities": {"tools": {}},
                 "serverInfo": {
                     "name": "flow-queue",
-                    "version": "1.0.0",
+                    "version": "1.1.0",
                 },
             },
         }
